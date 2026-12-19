@@ -1,0 +1,133 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main] # never pull_request_target: untrusted PR code must not get secrets
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: secure-note-vault:${{ github.sha }}
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest -v --cov=app --cov-report=term-missing --cov-fail-under=85
+
+  secret-scan:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # scan full history, not just the tip
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # No GITLEAKS_LICENSE needed for personal-account repositories.
+
+  sast-semgrep:
+    name: SAST (Semgrep CE)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    # Dependabot PRs cannot read repo secrets and add no first-party code worth scanning.
+    if: github.actor != 'dependabot[bot]'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Semgrep scan
+        # Findings print to stdout AND are written to a JSON report; --error fails the job on any.
+        run: >
+          semgrep scan
+          --config p/python --config p/owasp-top-ten --config p/dockerfile
+          --error --metrics=off --json-output=semgrep-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+          if-no-files-found: ignore
+
+  docker-build-and-trivy:
+    name: Docker build & Trivy
+    needs: [lint-and-test, secret-scan, sast-semgrep]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+      - name: Verify container runs as non-root (UID 10001)
+        run: |
+          uid="$(docker run --rm --entrypoint id "$IMAGE" -u)"
+          echo "container uid: $uid"
+          test "$uid" = "10001"
+      # Pinned to v0.36.0: earlier tags (< v0.35.0) were compromised in the supply-chain incident
+      # tracked as CVE-2026-33634. Keep this pinned and let Dependabot propose reviewed bumps.
+      - name: Trivy image scan (OS + library CVEs)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          output: trivy-image.txt
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+      - name: Trivy config scan (Dockerfile / Compose misconfig)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          output: trivy-config.txt
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+      - name: Show Trivy results
+        if: always()
+        run: cat trivy-image.txt trivy-config.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trivy-reports
+          path: |
+            trivy-image.txt
+            trivy-config.txt
+          if-no-files-found: ignore
+
+  deploy-render:
+    name: Deploy to Render
+    needs: [docker-build-and-trivy]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Trigger Render deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::error::RENDER_DEPLOY_HOOK_URL secret is empty. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          curl -sfS -X POST "$RENDER_DEPLOY_HOOK_URL" > /dev/null
+          echo "Render deploy triggered."

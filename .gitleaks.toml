@@ -1,0 +1,13 @@
+# Gitleaks baseline: ALL default rules stay enabled.
+title = "secure-note-vault gitleaks config"
+
+[extend]
+useDefault = true
+
+# Narrow allowlist: matches ONLY when BOTH the file path AND the exact synthetic string match
+# (condition = "AND"). Nothing else in the repo, tests or docs is exempted.
+[[allowlists]]
+description = "Synthetic JWT signing key used only by the pytest fixtures"
+condition = "AND"
+paths = ['''^tests/conftest\.py$''']
+regexes = ['''test-only-jwt-secret-[0-9a-f-]+synthetic''']
